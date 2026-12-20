@@ -8,8 +8,19 @@ A simple video stabilisation for Android, based on:
 
 ## Analyse step
 
-It tries to detect the transformations between two consecutive frames: transition (X and Y) and rotation.
-Using this values it calculates a trajectory: for each frame it calculates the transition and rotation compared to the first frame.
+It estimates the transformation between consecutive frames and composes these
+into a camera path relative to the first frame. The Still algorithm also uses
+this adjacent-frame path.
+
+The motion method can be selected independently of the stabilization algorithm:
+* **Phase** (default, as in VideoStabDesktop): phase correlation estimates translation.
+* **Similarity**: feature tracking estimates translation, rotation and uniform scale.
+* **Homography**: feature tracking estimates a projective transform, retained during warping and auto-cropping.
+* **Phase similarity**: phase correlation initializes feature tracking for a similarity transform.
+
+All methods use adjacent frames and the mask, if provided. Unreliable estimates stop
+processing with an error; phase correlation also rejects shifts exceeding 25% of
+the frame dimensions.
 
 ## Stabilisation
 
@@ -57,6 +68,7 @@ In order;
 ![](screenshot/parameters.jpg)
 
 * Algorithm: see "How it works" section for more details
+* Motion method: select the OpenCV motion estimator described above
 * Strength: seconds to be used for moving average window (1, 2, 3 or 4 seconds)
 * Crop: because the frames can be moved and rorated you can have black regions. This can be cropped (Auto, 0%, 5%, 10%)
 * FPS: you can for a specific FPS if the auto detection failes
@@ -69,7 +81,7 @@ In order:
 * Play original video
 * Play stabilized video (it will apply the stabilisation if needed)
 * Stop the player
-* Edit stabilisation mask (used only for "Still" algorithm)
+* Edit stabilisation mask (used by all motion methods)
 
 ## Mask
 

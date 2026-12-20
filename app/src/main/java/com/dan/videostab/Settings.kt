@@ -31,6 +31,7 @@ class Settings( private val activity: Activity) {
     }
 
     var algorithm: Int = ALGORITHM_GENERIC
+    var motionMethod: Int = MotionMethod.PHASE.ordinal
     var strength: Int = 1
     var encodeH265 = true
     var keepAudio = false

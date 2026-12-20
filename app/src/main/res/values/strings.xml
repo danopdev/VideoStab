@@ -1,5 +1,12 @@
 <resources>
     <string name="app_name">VideoStab</string>
+    <string name="motion_method_label">Motion method:</string>
+    <string-array name="motion_method">
+        <item>Similarity</item>
+        <item>Homography</item>
+        <item>Phase similarity</item>
+        <item>Phase</item>
+    </string-array>
     <string-array name="algorithm">
         <item>Generic</item>
         <item>Generic (B)</item>

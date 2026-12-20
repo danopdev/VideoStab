@@ -65,18 +65,25 @@ class VideoFramesInput( private val context: Context, private val _videoUri: Uri
         var counter = 0
         withVideoInput { videoInput ->
             val frame = Mat()
-            while(counter < _size && videoInput.read(frame)) {
-                if (!callback(counter, _size, frame)) {
-                    break
+            try {
+                while(counter < _size && videoInput.read(frame)) {
+                    if (!callback(counter, _size, frame)) {
+                        break
+                    }
+                    counter++
                 }
-                counter++
+            } finally {
+                frame.release()
             }
         }
     }
 
     private fun withVideoInput(callback: (VideoCapture)->Unit) {
         val videoInput = open(context, _videoUri)
-        callback(videoInput)
-        videoInput.release()
+        try {
+            callback(videoInput)
+        } finally {
+            videoInput.release()
+        }
     }
 }

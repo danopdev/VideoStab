@@ -133,10 +133,13 @@ class ImagesFramesInput(private val context: Context, inputUris: List<Uri>) : Fr
 
     override fun forEachFrame(callback: (Int, Int, Mat) -> Boolean) {
         var counter = 0
-        for(uri in _uris) {
-            if (!callback( counter, _uris.size, scaleImage(loadImage(context, uri)) )) break
-            counter++
+        try {
+            for(uri in _uris) {
+                if (!callback( counter, _uris.size, scaleImage(loadImage(context, uri)) )) break
+                counter++
+            }
+        } finally {
+            _scaledImage.release()
         }
-        _scaledImage.release()
     }
 }

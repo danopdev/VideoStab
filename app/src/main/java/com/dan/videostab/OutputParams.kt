@@ -10,6 +10,7 @@ class OutputParams {
 
         const val KEY_FPS = "FPS"
         const val KEY_ALGORITHM = "ALGORITHM"
+        const val KEY_MOTION_METHOD = "MOTION_METHOD"
         const val KEY_STRENGTH = "STRENGTH"
         const val KEY_CROP = "CROP"
         const val KEY_ALIGN = "ALIGN"

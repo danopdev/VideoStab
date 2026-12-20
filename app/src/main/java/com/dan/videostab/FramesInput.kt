@@ -24,7 +24,8 @@ abstract class FramesInput {
     fun firstFrame(): Mat {
         var firstFrame = Mat()
         forEachFrame { _, _, frame ->
-            firstFrame = frame
+            firstFrame.release()
+            firstFrame = frame.clone()
             false
         }
         return firstFrame

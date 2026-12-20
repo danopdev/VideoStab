@@ -10,16 +10,12 @@ import android.view.*
 import androidx.appcompat.app.AppCompatActivity
 import com.dan.videostab.databinding.MainFragmentBinding
 import kotlinx.coroutines.*
-import org.opencv.calib3d.Calib3d.estimateAffinePartial2D
 import org.opencv.core.*
 import org.opencv.core.CvType.CV_64F
 import org.opencv.imgproc.Imgproc.*
-import org.opencv.video.Video.calcOpticalFlowPyrLK
 import java.io.File
 import java.io.FileNotFoundException
 import kotlin.math.atan2
-import kotlin.math.max
-import kotlin.math.sin
 
 
 class MainFragment(activity: MainActivity) : AppFragment(activity) {
@@ -34,7 +30,11 @@ class MainFragment(activity: MainActivity) : AppFragment(activity) {
 
         private fun fixBorder(frame: Mat, crop: Double) {
             val t = getRotationMatrix2D(Point(frame.cols() / 2.0, frame.rows() / 2.0), 0.0, 1.0 + crop)
-            warpAffine(frame, frame, t, frame.size(), INTER_LANCZOS4)
+            try {
+                warpAffine(frame, frame, t, frame.size(), INTER_LANCZOS4)
+            } finally {
+                t.release()
+            }
         }
 
         fun show(activity: MainActivity) {
@@ -44,8 +44,8 @@ class MainFragment(activity: MainActivity) : AppFragment(activity) {
 
     private lateinit var binding: MainFragmentBinding
     private var framesInput: FramesInput? = null
-    private var videoTrajectory: Trajectory? = null
-    private var videoTrajectoryStill: Trajectory? = null
+    private var cameraPath: List<DoubleArray>? = null
+    private var analyzedMethod: MotionMethod? = null
     private var firstFrame = Mat()
     private var firstFrameMask = Mat()
     private var menuSave: MenuItem? = null
@@ -117,6 +117,7 @@ class MainFragment(activity: MainActivity) : AppFragment(activity) {
         binding = MainFragmentBinding.inflate(inflater)
 
         binding.algorithm.setSelection(settings.algorithm)
+        binding.motionMethod.setSelection(settings.motionMethod)
         binding.seekBarStrength.progress = settings.strength
 
         binding.video.setAudioFocusRequest(AudioManager.AUDIOFOCUS_NONE)
@@ -129,8 +130,7 @@ class MainFragment(activity: MainActivity) : AppFragment(activity) {
         binding.editMask.setOnClickListener {
             if (!firstFrame.empty()) {
                 MaskEditFragment.show( activity, firstFrame, firstFrameMask ) {
-                    videoTrajectory = null
-                    videoTrajectoryStill = null
+                    cameraPath = null
                     maskId++
                 }
             }
@@ -194,6 +194,7 @@ class MainFragment(activity: MainActivity) : AppFragment(activity) {
             R.id.menuSave -> {
                 handleSave()
                 settings.algorithm = binding.algorithm.selectedItemPosition
+                settings.motionMethod = binding.motionMethod.selectedItemPosition
                 settings.strength = binding.seekBarStrength.progress
                 settings.saveProperties()
                 return true
@@ -337,208 +338,50 @@ class MainFragment(activity: MainActivity) : AppFragment(activity) {
         }
     }
 
-    private fun getGoodFeaturesToTrack(frame: Mat, points2f: MatOfPoint2f) {
-        val points = MatOfPoint()
-
-        goodFeaturesToTrack(
-            frame,
-            points,
-            200,
-            0.01,
-            30.0,
-            firstFrameMask)
-
-        points2f.fromList(points.toList())
-    }
-
-    private fun calculateTransformation(prevFrame: Mat, prevFramePoints: MatOfPoint2f, newFrame: Mat): Triple<Double, Double, Double> {
-        // Calculate optical flow (i.e. track feature points)
-        val newFramePoints = MatOfPoint2f()
-        val status = MatOfByte()
-        val err = MatOfFloat()
-        calcOpticalFlowPyrLK(prevFrame, newFrame, prevFramePoints, newFramePoints, status, err)
-
-        // Filter only valid points
-        val prevFramePointsList = prevFramePoints.toList()
-        val newFramePointsList = newFramePoints.toList()
-        val statusList = status.toList()
-
-        val prevFramePointsFilteredList = mutableListOf<Point>()
-        val newFramePointsFilteredList = mutableListOf<Point>()
-
-        for( i in prevFramePointsList.indices ) {
-            if (0.toByte() != statusList[i]) {
-                prevFramePointsFilteredList.add(prevFramePointsList[i])
-                newFramePointsFilteredList.add(newFramePointsList[i])
-            }
-        }
-
-        // Find transformation matrix
-        val prevFramePointsMat = MatOfPoint2f()
-        val newFramePointsMat = MatOfPoint2f()
-
-        prevFramePointsMat.fromList(prevFramePointsFilteredList)
-        newFramePointsMat.fromList(newFramePointsFilteredList)
-
-        val transformation = estimateAffinePartial2D(prevFramePointsMat, newFramePointsMat)
-
-        if (transformation.empty()) {
-            return Triple(0.0, 0.0, 0.0)
-        }
-
-        // Extract translation
-        val dx = transformation.get(0, 2)[0]
-        val dy = transformation.get(1, 2)[0]
-
-        // Extract rotation angle
-        val da = atan2(transformation.get(1, 0)[0], transformation.get(0, 0)[0])
-
-        return Triple(dx, dy, da)
-    }
-
-    private fun stabAnalyzeAsyncStill(framesInput: FramesInput) {
-        videoTrajectoryStill = null
-
-        val trajectoryX = mutableListOf<Double>()
-        val trajectoryY = mutableListOf<Double>()
-        val trajectoryA = mutableListOf<Double>()
-
-        val firstFramePoints = MatOfPoint2f()
-        val firstFrameGray = Mat()
-        val frameGray = Mat()
-
-        BusyDialog.showCancel()
-
-        framesInput.forEachFrame { index, size, readFrame ->
-            BusyDialog.show(TITLE_ANALYSE, index, size)
-
-            if (BusyDialog.isCanceled()) {
-                false
-            } else {
-                if (0 == index) {
-                    cvtColor(readFrame, firstFrameGray, COLOR_BGR2GRAY)
-                    getGoodFeaturesToTrack(firstFrameGray, firstFramePoints)
-                    trajectoryX.add(0.0)
-                    trajectoryY.add(0.0)
-                    trajectoryA.add(0.0)
-                } else {
-                    cvtColor(readFrame, frameGray, COLOR_BGR2GRAY)
-                    val deltas =
-                        calculateTransformation(firstFrameGray, firstFramePoints, frameGray)
-                    trajectoryX.add(-deltas.first)
-                    trajectoryY.add(-deltas.second)
-                    trajectoryA.add(-deltas.third)
-                }
-
-                true
-            }
-        }
-
-        if (!BusyDialog.isCanceled()) {
-            videoTrajectoryStill = Trajectory(trajectoryX.toList(), trajectoryY.toList(), trajectoryA.toList())
-        }
-
-        firstFramePoints.release()
-        firstFrameGray.release()
-        frameGray.release()
-    }
-
-    private fun stabAnalyzeAsyncMoving(framesInput: FramesInput) {
-        videoTrajectory = null
-
-        val trajectoryX = mutableListOf<Double>()
-        val trajectoryY = mutableListOf<Double>()
-        val trajectoryA = mutableListOf<Double>()
-
-        val prevFramePoints = MatOfPoint2f()
+    private fun stabAnalyzeAsync(framesInput: FramesInput, method: MotionMethod) {
+        cameraPath = null
+        val path = mutableListOf<DoubleArray>()
         var prevFrameGray = Mat()
-        var x = 0.0
-        var y = 0.0
-        var a = 0.0
-
         BusyDialog.showCancel()
-
-        framesInput.forEachFrame { index, size, readFrame ->
-            BusyDialog.show(TITLE_ANALYSE, index, size)
-
-            if (BusyDialog.isCanceled()) {
-                false
-            } else {
-                if (0 == index) {
-                    cvtColor(readFrame, prevFrameGray, COLOR_BGR2GRAY)
+        try {
+            framesInput.forEachFrame { index, size, readFrame ->
+                BusyDialog.show(TITLE_ANALYSE, index, size)
+                if (BusyDialog.isCanceled()) {
+                    false
                 } else {
-                    getGoodFeaturesToTrack(prevFrameGray, prevFramePoints)
-
                     val frameGray = Mat()
-                    cvtColor(readFrame, frameGray, COLOR_BGR2GRAY)
-                    val deltas = calculateTransformation(prevFrameGray, prevFramePoints, frameGray)
-                    x += deltas.first
-                    y += deltas.second
-                    a += deltas.third
-                    prevFrameGray.release()
-                    prevFrameGray = frameGray
+                    try {
+                        cvtColor(readFrame, frameGray, COLOR_BGR2GRAY)
+                        if (index == 0) {
+                            path.add(Transform.identity())
+                        } else {
+                            require(frameGray.size() == prevFrameGray.size()) { "Frame $index: frame size changed" }
+                            val step = MotionEstimator.estimate(prevFrameGray, frameGray, firstFrameMask, index, method)
+                            val next = Transform.multiply(step, path.last())
+                            if (method == MotionMethod.HOMOGRAPHY) {
+                                require(next[8].isFinite() && kotlin.math.abs(next[8]) > 1e-9) { "Frame $index: invalid accumulated homography" }
+                                val scale = next[8]
+                                for (i in next.indices) next[i] /= scale
+                                Transform.validate(next, frameGray.cols(), frameGray.rows(), true, index)
+                            }
+                            path.add(next)
+                        }
+                        prevFrameGray.release()
+                        prevFrameGray = frameGray.clone()
+                    } finally {
+                        frameGray.release()
+                    }
+                    true
                 }
-
-                trajectoryX.add(x)
-                trajectoryY.add(y)
-                trajectoryA.add(a)
-
-                true
             }
+        } finally {
+            prevFrameGray.release()
         }
-
-        prevFrameGray.release()
-        prevFramePoints.release()
-
-        if(!BusyDialog.isCanceled()) {
-            videoTrajectory = Trajectory(trajectoryX.toList(), trajectoryY.toList(), trajectoryA.toList())
+        if (!BusyDialog.isCanceled()) {
+            require(path.isNotEmpty()) { "Input contains no frames" }
+            cameraPath = path
+            analyzedMethod = method
         }
-    }
-
-    private fun stabCalculateAutoCrop( transforms: Trajectory, framesInput: FramesInput ): Double {
-        var crop = 0.0
-
-        for (index in transforms.x.indices) {
-            val dx = transforms.x[index]
-            val dy = transforms.y[index]
-            val da = transforms.a[index]
-
-            var frameCropLeft = 0.0
-            var frameCropRight = 0.0
-            var frameCropTop = 0.0
-            var frameCropBottom = 0.0
-
-            if (dx >= 0) {
-                frameCropLeft = dx
-            } else {
-                frameCropRight = -dx
-            }
-
-            if (dy >= 0) {
-                frameCropTop = dy
-            } else {
-                frameCropBottom = -dy
-            }
-
-            val extra = framesInput.height * sin(da)
-            frameCropTop += extra
-            frameCropBottom += extra
-
-            val frameCropWidth = max(frameCropLeft, frameCropRight) * 2 / framesInput.width
-            val frameCropHeight = max(frameCropTop, frameCropBottom) * 2 / framesInput.height
-            val frameCrop = max(frameCropWidth, frameCropHeight)
-            crop = max(crop, frameCrop)
-        }
-
-        crop += 0.02
-        return crop
-    }
-
-    private fun stabGetCrop( transforms: Trajectory, framesInput: FramesInput ): Double {
-        val cropOption = binding.crop.selectedItem as String
-        val percentIndex = cropOption.indexOf('%')
-        if (percentIndex > 0) return cropOption.substring(0, percentIndex).toInt() / 100.0
-        return stabCalculateAutoCrop(transforms, framesInput)
     }
 
     private fun stabChangeFpsAsync(outputParams: OutputParams) {
@@ -552,22 +395,25 @@ class MainFragment(activity: MainActivity) : AppFragment(activity) {
         val framesInput = this.framesInput ?: return
 
         val algorithm = outputParams.get(OutputParams.KEY_ALGORITHM)
-        var trajectory = if (Settings.ALGORITHM_STILL == algorithm) {
-            if (null == videoTrajectoryStill) stabAnalyzeAsyncStill(framesInput)
-            videoTrajectoryStill
-        } else {
-            if (null == videoTrajectory) stabAnalyzeAsyncMoving(framesInput)
-            videoTrajectory
-        }
-
-        if (null == trajectory) return
+        val method = MotionMethod.values()[outputParams.get(OutputParams.KEY_MOTION_METHOD)]
+        if (cameraPath == null || analyzedMethod != method) stabAnalyzeAsync(framesInput, method)
+        val path = cameraPath ?: return
+        val centerX = framesInput.width / 2.0
+        val centerY = framesInput.height / 2.0
+        val positions = path.map { Transform.map(it, centerX, centerY) }
+        val trajectory = Trajectory(
+            positions.map { it.first - centerX },
+            positions.map { it.second - centerY },
+            path.map { atan2(it[3], it[0]) }
+        )
 
         TmpFiles(tmpFolder).delete("tmp_")
 
         val outputFrameRate = outputParams.get(OutputParams.KEY_FPS)
 
+        val transforms: List<DoubleArray>
         if (Settings.ALGORITHM_STILL != algorithm) {
-            val movingAverageWindowSize = outputFrameRate * (binding.seekBarStrength.progress + 1)
+            val movingAverageWindowSize = outputFrameRate * (outputParams.get(OutputParams.KEY_STRENGTH) + 1)
 
             val newTrajectoryX: List<Double>
             val newTrajectoryY: List<Double>
@@ -629,14 +475,24 @@ class MainFragment(activity: MainActivity) : AppFragment(activity) {
                 }
             }
 
-            trajectory = Trajectory(
-                trajectory.x.delta(newTrajectoryX),
-                trajectory.y.delta(newTrajectoryY),
-                trajectory.a.delta(newTrajectoryA),
-            )
+            transforms = path.indices.map { index ->
+                if (index == 0) Transform.identity()
+                else Transform.multiply(
+                    Transform.pose(newTrajectoryX[index], newTrajectoryY[index], newTrajectoryA[index], framesInput.width, framesInput.height),
+                    Transform.inverse(path[index])
+                )
+            }
+        } else {
+            transforms = path.map { Transform.inverse(it) }
         }
 
-        val crop = stabGetCrop(trajectory, framesInput)
+        val crop = when (outputParams.get(OutputParams.KEY_CROP)) {
+            0 -> Transform.crop(transforms, framesInput.width, framesInput.height)
+            1 -> 0.0
+            2 -> 0.05
+            3 -> 0.10
+            else -> throw IllegalArgumentException("Invalid crop selection")
+        }
 
         val videoOutput = VideoEncoder.create(
             tmpOutputVideo,
@@ -652,26 +508,30 @@ class MainFragment(activity: MainActivity) : AppFragment(activity) {
         }
 
         val frameStabilized = Mat()
-        val t = Mat(2, 3, CV_64F)
+        val t = Mat(3, 3, CV_64F)
 
-        BusyDialog.showCancel()
-        framesInput.forEachFrame { index, size, frame ->
-            BusyDialog.show(TITLE_STABILIZE, index, size)
-            if (BusyDialog.isCanceled()) {
-                false
-            } else {
-                trajectory.getTransform(index, t)
-                warpAffine(frame, frameStabilized, t, frame.size(), INTER_LANCZOS4)
-
-                if (crop >= 0.001) fixBorder(frameStabilized, crop)
-                videoOutput.write(frameStabilized)
-
-                true
+        try {
+            BusyDialog.showCancel()
+            framesInput.forEachFrame { index, size, frame ->
+                BusyDialog.show(TITLE_STABILIZE, index, size)
+                if (BusyDialog.isCanceled()) {
+                    false
+                } else {
+                    t.put(0, 0, *transforms[index])
+                    warpPerspective(frame, frameStabilized, t, frame.size(), INTER_LANCZOS4)
+                    if (crop >= 0.001) fixBorder(frameStabilized, crop)
+                    videoOutput.write(frameStabilized)
+                    true
+                }
             }
+        } catch (e: Exception) {
+            File(tmpOutputVideo).delete()
+            throw e
+        } finally {
+            videoOutput.release()
+            frameStabilized.release()
+            t.release()
         }
-
-        videoOutput.release()
-        frameStabilized.release()
 
         if (BusyDialog.isCanceled()) {
             File(tmpOutputVideo).delete()
@@ -688,7 +548,8 @@ class MainFragment(activity: MainActivity) : AppFragment(activity) {
                 BusyDialog.show(initialMessage, 0, size)
                 asyncTask()
             } catch (e: Exception) {
-                //TODO
+                e.printStackTrace()
+                showToast(e.message ?: "Operation failed")
             }
 
             runOnUiThread {
@@ -703,6 +564,7 @@ class MainFragment(activity: MainActivity) : AppFragment(activity) {
         val outputParams = OutputParams()
 
         outputParams.set(OutputParams.KEY_ALGORITHM, binding.algorithm.selectedItemPosition)
+        outputParams.set(OutputParams.KEY_MOTION_METHOD, binding.motionMethod.selectedItemPosition)
         outputParams.set(OutputParams.KEY_STRENGTH, if (Settings.ALGORITHM_STILL == binding.algorithm.selectedItemPosition) 0 else binding.seekBarStrength.progress)
         outputParams.set(OutputParams.KEY_CROP, binding.crop.selectedItemPosition)
         outputParams.set(OutputParams.KEY_ALIGN, maskId)
@@ -724,8 +586,8 @@ class MainFragment(activity: MainActivity) : AppFragment(activity) {
 
         maskId = 0
         outputParams = null
-        videoTrajectory = null
-        videoTrajectoryStill = null
+        cameraPath = null
+        analyzedMethod = null
         firstFrame.release()
         firstFrameMask.release()
         TmpFiles(tmpFolder).delete()
@@ -775,6 +637,7 @@ class MainFragment(activity: MainActivity) : AppFragment(activity) {
         val enabled = null != framesInput
 
         binding.algorithm.isEnabled = enabled
+        binding.motionMethod.isEnabled = enabled
         binding.seekBarStrength.isEnabled = enabled
         binding.crop.isEnabled = enabled
         binding.fps.isEnabled = enabled
@@ -783,7 +646,7 @@ class MainFragment(activity: MainActivity) : AppFragment(activity) {
         binding.stop.isEnabled = enabled
         binding.editMask.isEnabled = enabled
 
-        menuSave?.isEnabled = tmpOutputVideoExists
+        menuSave?.isEnabled = tmpOutputVideoExists && outputParams != null
 
         if (null == framesInput) {
             binding.video.setVideoURI(null)
