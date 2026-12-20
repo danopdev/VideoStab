@@ -1,13 +1,17 @@
 package com.dan.videostab
 
+import android.Manifest
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.media.AudioManager
 import android.media.MediaScannerConnection
 import android.net.Uri
+import android.os.Build
 import android.os.Bundle
 import android.os.Parcelable
 import android.view.*
 import androidx.appcompat.app.AppCompatActivity
+import androidx.core.content.ContextCompat
 import com.dan.videostab.databinding.MainFragmentBinding
 import kotlinx.coroutines.*
 import org.opencv.core.*
@@ -27,6 +31,7 @@ class MainFragment(activity: MainActivity) : AppFragment(activity) {
         const val INTENT_OPEN_VIDEO = 2
         const val INTENT_OPEN_IMAGES = 3
         const val INTENT_OPEN_FOLDER = 4
+        const val REQUEST_SAVE_PERMISSION = 5
 
         private fun fixBorder(frame: Mat, crop: Double) {
             val t = getRotationMatrix2D(Point(frame.cols() / 2.0, frame.rows() / 2.0), 0.0, 1.0 + crop)
@@ -290,37 +295,59 @@ class MainFragment(activity: MainActivity) : AppFragment(activity) {
     }
 
     private fun handleSave() {
+        if (Build.VERSION.SDK_INT <= Build.VERSION_CODES.P &&
+            ContextCompat.checkSelfPermission(requireContext(), Manifest.permission.WRITE_EXTERNAL_STORAGE) != PackageManager.PERMISSION_GRANTED) {
+            requestPermissions(arrayOf(Manifest.permission.WRITE_EXTERNAL_STORAGE), REQUEST_SAVE_PERMISSION)
+            return
+        }
         runAsync(TITLE_SAVE, -1, false) {
             saveAsync()
         }
     }
 
-    private fun saveAsync() {
-        var success = false
-        val framesInput = this.framesInput ?: return
-        val outputFile = getOutputFile(framesInput)
-        val inputVideoUri = framesInput.videoUri
-
-        try {
-            if (null != inputVideoUri && settings.keepAudio) {
-                VideoTools.combineVideoAndAudio(requireContext(), outputFile, Uri.fromFile(File(tmpOutputVideo)), inputVideoUri)
+    override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (requestCode == REQUEST_SAVE_PERMISSION) {
+            if (grantResults.isNotEmpty() && grantResults[0] == PackageManager.PERMISSION_GRANTED) {
+                handleSave()
             } else {
-                val inputStream = File(tmpOutputVideo).inputStream()
-                val outputStream = outputFile.outputStream()
-                inputStream.copyTo(outputStream)
-                inputStream.close()
-                outputStream.close()
+                showToast("Storage permission is required to save on Android 9")
+            }
+        }
+    }
+
+    private fun saveAsync() {
+        val framesInput = this.framesInput ?: return
+        val context = requireContext()
+        var audioOutput: File? = null
+        try {
+            val inputVideoUri = framesInput.videoUri
+            val source = if (inputVideoUri != null && settings.keepAudio) {
+                val combined = File.createTempFile("tmp_audio_", ".mp4", context.cacheDir)
+                audioOutput = combined
+                VideoTools.combineVideoAndAudio(context, combined, Uri.fromFile(File(tmpOutputVideo)), inputVideoUri)
+                combined
+            } else {
+                File(tmpOutputVideo)
             }
 
-            //Add it to gallery
-            MediaScannerConnection.scanFile(context, arrayOf(outputFile.absolutePath), null, null)
-
-            success = true
-        } catch (e: Exception) {
-            e.printStackTrace()
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                VideoOutputStore.save(context, source, framesInput.name)
+                showToast("Saved to Movies/VideoStab")
+            } else {
+                val outputFile = getOutputFile(framesInput)
+                try {
+                    outputFile.outputStream().use { dest -> source.inputStream().use { it.copyTo(dest) } }
+                } catch (e: Exception) {
+                    outputFile.delete()
+                    throw e
+                }
+                MediaScannerConnection.scanFile(context, arrayOf(outputFile.absolutePath), null, null)
+                showToast("Saved: ${outputFile.absolutePath}")
+            }
+        } finally {
+            audioOutput?.delete()
         }
-
-        showToast(if (success) "Saved: ${outputFile.absolutePath}" else "Failed !")
     }
 
     private fun createOutputFolder() {

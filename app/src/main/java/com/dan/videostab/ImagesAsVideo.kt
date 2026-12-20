@@ -95,12 +95,10 @@ open class ImagesAsVideo @JvmOverloads constructor(
         invalidate()
     }
 
-    override fun onDraw(canvas: Canvas?) {
+    override fun onDraw(canvas: Canvas) {
         super.onDraw(canvas)
 
         _bitmapDisplayed = true
-        if (null == canvas) return
-
         canvas.drawRGB(0,0,0)
 
         val bitmap = _bitmap ?: return

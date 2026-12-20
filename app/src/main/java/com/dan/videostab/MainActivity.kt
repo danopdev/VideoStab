@@ -1,26 +1,16 @@
 package com.dan.videostab
 
-import android.Manifest
-import android.content.pm.PackageManager
 import android.os.Bundle
+import android.os.Build
 import android.view.MenuItem
 import android.widget.Toast
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
-import androidx.core.app.ActivityCompat
-import androidx.core.content.ContextCompat
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowInsetsCompat
 
 
 class MainActivity : AppCompatActivity() {
-    companion object {
-        val PERMISSIONS = arrayOf(
-            Manifest.permission.READ_EXTERNAL_STORAGE,
-            Manifest.permission.WRITE_EXTERNAL_STORAGE
-        )
-
-        const val REQUEST_PERMISSIONS = 1
-    }
-
     private val stack = mutableListOf<Pair<String, AppFragment>>()
     val settings: Settings by lazy { Settings(this) }
 
@@ -64,23 +54,7 @@ class MainActivity : AppCompatActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
-        if (!askPermissions())
-            onPermissionsAllowed()
-    }
-
-    override fun onRequestPermissionsResult(
-        requestCode: Int,
-        permissions: Array<String>,
-        grantResults: IntArray
-    ) {
-        when (requestCode) {
-            REQUEST_PERMISSIONS -> {
-                handleRequestPermissions(grantResults)
-                return
-            }
-        }
-
-        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        initializeApp()
     }
 
     override fun onOptionsItemSelected(item: MenuItem): Boolean {
@@ -115,34 +89,7 @@ class MainActivity : AppCompatActivity() {
             .show()
     }
 
-    private fun askPermissions(): Boolean {
-        for (permission in PERMISSIONS) {
-            if (ContextCompat.checkSelfPermission(this, permission) != PackageManager.PERMISSION_GRANTED) {
-                ActivityCompat.requestPermissions(this, PERMISSIONS, REQUEST_PERMISSIONS)
-                return true
-            }
-        }
-
-        return false
-    }
-
-    private fun handleRequestPermissions(grantResults: IntArray) {
-        var allowedAll = grantResults.size >= PERMISSIONS.size
-
-        if (grantResults.size >= PERMISSIONS.size) {
-            for (result in grantResults) {
-                if (result != PackageManager.PERMISSION_GRANTED) {
-                    allowedAll = false
-                    break
-                }
-            }
-        }
-
-        if (allowedAll) onPermissionsAllowed()
-        else fatalError("You must allow permissions !")
-    }
-
-    private fun onPermissionsAllowed() {
+    private fun initializeApp() {
         try {
             System.loadLibrary("opencv_java4")
         } catch (e: Exception) {
@@ -150,6 +97,22 @@ class MainActivity : AppCompatActivity() {
         }
 
         setContentView(R.layout.activity_main)
+        if (Build.VERSION.SDK_INT >= 35) {
+            val decor = window.decorView
+            val left = decor.paddingLeft
+            val top = decor.paddingTop
+            val right = decor.paddingRight
+            val bottom = decor.paddingBottom
+            ViewCompat.setOnApplyWindowInsetsListener(decor) { view, insets ->
+                val systemBars = insets.getInsets(
+                    WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout()
+                )
+                view.setPadding(left + systemBars.left, top + systemBars.top,
+                    right + systemBars.right, bottom + systemBars.bottom)
+                WindowInsetsCompat.CONSUMED
+            }
+            ViewCompat.requestApplyInsets(decor)
+        }
         MainFragment.show(this)
     }
 }
