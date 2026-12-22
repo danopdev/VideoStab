@@ -9,6 +9,15 @@ Android 10 and newer, saved videos are published to `Movies/VideoStab` using
 MediaStore without broad storage access. Android 9 requests storage permission
 when saving.
 
+## Build a release APK
+
+Run `./build-release.sh` from the repository directory. It builds the release
+variant using the Gradle wrapper; the APK is written to
+`app/build/outputs/apk/release/`. Additional Gradle options can be passed to
+the script, for example `./build-release.sh --offline`. The script detects the
+standard Android SDK locations on Linux and macOS. For a custom SDK location,
+set `ANDROID_HOME` before running it.
+
 # How it works
 
 ## Analyse step
