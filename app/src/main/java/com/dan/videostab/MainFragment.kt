@@ -12,6 +12,7 @@ import android.os.Parcelable
 import android.view.*
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
+import androidx.lifecycle.lifecycleScope
 import com.dan.videostab.databinding.MainFragmentBinding
 import kotlinx.coroutines.*
 import org.opencv.core.*
@@ -56,6 +57,7 @@ class MainFragment(activity: MainActivity) : AppFragment(activity) {
     private var menuSave: MenuItem? = null
     private var outputParams: OutputParams? = null
     private var maskId: Int = 0
+    private var asyncJob: Job? = null
 
     private val tmpFolder: String
         get() = requireContext().cacheDir.absolutePath
@@ -568,21 +570,27 @@ class MainFragment(activity: MainActivity) : AppFragment(activity) {
     }
 
     private fun runAsync(initialMessage: String, size: Int, playStabilizedOnFinish: Boolean, asyncTask: () -> Unit) {
+        if (asyncJob?.isActive == true) return
         videoStop()
 
-        GlobalScope.launch(Dispatchers.Default) {
+        asyncJob = viewLifecycleOwner.lifecycleScope.launch {
             try {
-                BusyDialog.show(initialMessage, 0, size)
-                asyncTask()
+                withContext(Dispatchers.Default) {
+                    BusyDialog.show(initialMessage, 0, size)
+                    asyncTask()
+                }
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
                 e.printStackTrace()
                 showToast(e.message ?: "Operation failed")
-            }
-
-            runOnUiThread {
-                updateView()
-                BusyDialog.dismiss()
-                if (playStabilizedOnFinish) videoPlayStabilized(false)
+            } finally {
+                withContext(Dispatchers.Main) {
+                    asyncJob = null
+                    updateView()
+                    BusyDialog.dismiss()
+                    if (playStabilizedOnFinish) videoPlayStabilized(false)
+                }
             }
         }
     }
