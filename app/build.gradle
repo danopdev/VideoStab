@@ -24,7 +24,7 @@ android {
 
     defaultConfig {
         applicationId "com.dan.videostab"
-        minSdkVersion 28
+        minSdkVersion 29
         targetSdkVersion 36
         versionCode 9
         versionName '1.9'

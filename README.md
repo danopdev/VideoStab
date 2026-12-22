@@ -4,10 +4,9 @@ A simple video stabilisation for Android, based on:
 * https://learnopencv.com/video-stabilization-using-point-feature-matching-in-opencv/
 * https://github.com/spmallick/learnopencv/tree/master/VideoStabilization
 
-The app targets Android 16 (API 36) and supports Android 9 and newer. On
-Android 10 and newer, saved videos are published to `Movies/VideoStab` using
-MediaStore without broad storage access. Android 9 requests storage permission
-when saving.
+The app targets Android 16 (API 36) and supports Android 10 (API 29) and newer.
+Saved videos are published to `Movies/VideoStab` using MediaStore without broad
+storage access.
 
 ## Build a release APK
 
