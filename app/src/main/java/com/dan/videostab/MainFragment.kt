@@ -1,17 +1,13 @@
 package com.dan.videostab
 
-import android.Manifest
 import android.content.Intent
-import android.content.pm.PackageManager
 import android.media.AudioManager
 import android.media.MediaScannerConnection
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
-import android.os.Parcelable
 import android.view.*
-import androidx.appcompat.app.AppCompatActivity
-import androidx.core.content.ContextCompat
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.lifecycle.lifecycleScope
 import com.dan.videostab.databinding.MainFragmentBinding
 import kotlinx.coroutines.*
@@ -28,11 +24,6 @@ class MainFragment(activity: MainActivity) : AppFragment(activity) {
         const val TITLE_ANALYSE = "Analyse"
         const val TITLE_STABILIZE = "Stabilize"
         const val TITLE_SAVE = "Save"
-
-        const val INTENT_OPEN_VIDEO = 2
-        const val INTENT_OPEN_IMAGES = 3
-        const val INTENT_OPEN_FOLDER = 4
-        const val REQUEST_SAVE_PERMISSION = 5
 
         private fun fixBorder(frame: Mat, crop: Double) {
             val t = getRotationMatrix2D(Point(frame.cols() / 2.0, frame.rows() / 2.0), 0.0, 1.0 + crop)
@@ -58,6 +49,15 @@ class MainFragment(activity: MainActivity) : AppFragment(activity) {
     private var outputParams: OutputParams? = null
     private var maskId: Int = 0
     private var asyncJob: Job? = null
+    private val openVideoLauncher = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        uri?.let { openVideo(it) }
+    }
+    private val openImagesLauncher = registerForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
+        if (uris.isNotEmpty()) openImages(uris)
+    }
+    private val openFolderLauncher = registerForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
+        uri?.let { openFolder(it) }
+    }
 
     private val tmpFolder: String
         get() = requireContext().cacheDir.absolutePath
@@ -150,9 +150,11 @@ class MainFragment(activity: MainActivity) : AppFragment(activity) {
 
         if (null != intent && null != intent.action) {
             if (Intent.ACTION_SEND == intent.action) {
-                val extraStream = intent.getParcelableExtra<Parcelable>(Intent.EXTRA_STREAM)
-                if (null != extraStream) {
-                    initialUri = extraStream as Uri
+                initialUri = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    intent.getParcelableExtra(Intent.EXTRA_STREAM, Uri::class.java)
+                } else {
+                    @Suppress("DEPRECATION")
+                    intent.getParcelableExtra<Uri>(Intent.EXTRA_STREAM)
                 }
             } else if(Intent.ACTION_VIEW == intent.action){
                 initialUri = intent.data
@@ -216,70 +218,16 @@ class MainFragment(activity: MainActivity) : AppFragment(activity) {
         return super.onOptionsItemSelected(item)
     }
 
-    @Deprecated("Deprecated in Java")
-    override fun onActivityResult(requestCode: Int, resultCode: Int, intent: Intent?) {
-        if (resultCode == AppCompatActivity.RESULT_OK) {
-            when (requestCode) {
-                INTENT_OPEN_VIDEO -> {
-                    intent?.data?.let { uri -> openVideo(uri) }
-                    return
-                }
-
-                INTENT_OPEN_IMAGES -> {
-                    intent?.clipData?.let { clipData ->
-                        val uriList = mutableListOf<Uri>()
-                        val count = clipData.itemCount
-                        for (i in 0 until count) {
-                            uriList.add(clipData.getItemAt(i).uri)
-                        }
-                        openImages(uriList.toList())
-                    }
-                    return
-                }
-
-                INTENT_OPEN_FOLDER -> {
-                    intent?.data?.let { uri -> openFolder(uri) }
-                    return
-                }
-            }
-        }
-
-        @Suppress("DEPRECATION")
-        super.onActivityResult(requestCode, resultCode, intent)
-    }
-
     private fun handleOpenVideo() {
-        val intent = Intent(Intent.ACTION_OPEN_DOCUMENT)
-                .putExtra("android.content.extra.SHOW_ADVANCED", true)
-                .putExtra(Intent.EXTRA_ALLOW_MULTIPLE, false)
-                .putExtra(Intent.EXTRA_TITLE, "Select video")
-                .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                .addCategory(Intent.CATEGORY_OPENABLE)
-                .setType("video/*")
-        @Suppress("DEPRECATION")
-        startActivityForResult(intent, INTENT_OPEN_VIDEO)
+        openVideoLauncher.launch(arrayOf("video/*"))
     }
 
     private fun handleOpenImages() {
-        val intent = Intent(Intent.ACTION_OPEN_DOCUMENT)
-            .putExtra("android.content.extra.SHOW_ADVANCED", true)
-            .putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true)
-            .putExtra(Intent.EXTRA_TITLE, "Select images")
-            .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-            .addCategory(Intent.CATEGORY_OPENABLE)
-            .setType("image/*")
-        @Suppress("DEPRECATION")
-        startActivityForResult(intent, INTENT_OPEN_IMAGES)
+        openImagesLauncher.launch(arrayOf("image/*"))
     }
 
     private fun handleOpenFolder() {
-        val intent = Intent(Intent.ACTION_OPEN_DOCUMENT_TREE)
-            .putExtra("android.content.extra.SHOW_ADVANCED", true)
-            .putExtra(Intent.EXTRA_ALLOW_MULTIPLE, false)
-            .putExtra(Intent.EXTRA_TITLE, "Select folder")
-            .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-        @Suppress("DEPRECATION")
-        startActivityForResult(intent, INTENT_OPEN_FOLDER)
+        openFolderLauncher.launch(null)
     }
 
 
@@ -297,24 +245,8 @@ class MainFragment(activity: MainActivity) : AppFragment(activity) {
     }
 
     private fun handleSave() {
-        if (Build.VERSION.SDK_INT <= Build.VERSION_CODES.P &&
-            ContextCompat.checkSelfPermission(requireContext(), Manifest.permission.WRITE_EXTERNAL_STORAGE) != PackageManager.PERMISSION_GRANTED) {
-            requestPermissions(arrayOf(Manifest.permission.WRITE_EXTERNAL_STORAGE), REQUEST_SAVE_PERMISSION)
-            return
-        }
         runAsync(TITLE_SAVE, -1, false) {
             saveAsync()
-        }
-    }
-
-    override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
-        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
-        if (requestCode == REQUEST_SAVE_PERMISSION) {
-            if (grantResults.isNotEmpty() && grantResults[0] == PackageManager.PERMISSION_GRANTED) {
-                handleSave()
-            } else {
-                showToast("Storage permission is required to save on Android 9")
-            }
         }
     }
 

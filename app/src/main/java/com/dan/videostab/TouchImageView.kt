@@ -7,6 +7,7 @@ import android.view.GestureDetector
 import android.view.MotionEvent
 import android.view.ScaleGestureDetector
 import android.view.View
+import androidx.core.content.ContextCompat
 import androidx.core.graphics.toRect
 import kotlin.math.max
 import kotlin.math.min
@@ -265,8 +266,8 @@ open class TouchImageView @JvmOverloads constructor(
 
         val bitmap = this._bitmap
         if (null == bitmap) {
-            @Suppress("DEPRECATION")
-            val noImage = resources.getDrawable(android.R.drawable.ic_menu_report_image)
+            val noImage = ContextCompat.getDrawable(context, android.R.drawable.ic_menu_report_image)
+                ?: return
             noImage.bounds = bestFitRect(width, height, 100, 100).toRect()
             noImage.setTint(Color.GRAY)
             noImage.draw(canvas)
