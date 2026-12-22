@@ -5,17 +5,16 @@ import android.app.Activity
 import android.content.Context
 import android.os.Environment
 import java.io.File
-import kotlin.reflect.KMutableProperty
-import kotlin.reflect.KVisibility
-import kotlin.reflect.full.createType
-import kotlin.reflect.full.declaredMemberProperties
 
-/**
-Settings: all public var fields will be saved
- */
 class Settings( private val activity: Activity) {
 
     companion object {
+        private const val KEY_ALGORITHM = "algorithm"
+        private const val KEY_MOTION_METHOD = "motionMethod"
+        private const val KEY_STRENGTH = "strength"
+        private const val KEY_ENCODE_H265 = "encodeH265"
+        private const val KEY_KEEP_AUDIO = "keepAudio"
+
         const val ALGORITHM_GENERIC = 0
         const val ALGORITHM_GENERIC_B = 1
         const val ALGORITHM_STILL = 2
@@ -40,43 +39,23 @@ class Settings( private val activity: Activity) {
         loadProperties()
     }
 
-
-    private fun forEachSettingProperty( listener: (KMutableProperty<*>)->Unit ) {
-        for( member in this::class.declaredMemberProperties ) {
-            if (member.visibility == KVisibility.PUBLIC && member is KMutableProperty<*>) {
-                listener.invoke(member)
-            }
-        }
-    }
-
     private fun loadProperties() {
         val preferences = activity.getPreferences(Context.MODE_PRIVATE)
-
-        forEachSettingProperty { property ->
-            when( property.returnType ) {
-                Boolean::class.createType() -> property.setter.call( this, preferences.getBoolean( property.name, property.getter.call(this) as Boolean ) )
-                Int::class.createType() -> property.setter.call( this, preferences.getInt( property.name, property.getter.call(this) as Int ) )
-                Long::class.createType() -> property.setter.call( this, preferences.getLong( property.name, property.getter.call(this) as Long ) )
-                Float::class.createType() -> property.setter.call( this, preferences.getFloat( property.name, property.getter.call(this) as Float ) )
-                String::class.createType() -> property.setter.call( this, preferences.getString( property.name, property.getter.call(this) as String ) )
-            }
-        }
+        algorithm = preferences.getInt(KEY_ALGORITHM, algorithm)
+        motionMethod = preferences.getInt(KEY_MOTION_METHOD, motionMethod)
+        strength = preferences.getInt(KEY_STRENGTH, strength)
+        encodeH265 = preferences.getBoolean(KEY_ENCODE_H265, encodeH265)
+        keepAudio = preferences.getBoolean(KEY_KEEP_AUDIO, keepAudio)
     }
 
     fun saveProperties() {
         val preferences = activity.getPreferences(Context.MODE_PRIVATE)
-        val editor = preferences.edit()
-
-        forEachSettingProperty { property ->
-            when( property.returnType ) {
-                Boolean::class.createType() -> editor.putBoolean( property.name, property.getter.call(this) as Boolean )
-                Int::class.createType() -> editor.putInt( property.name, property.getter.call(this) as Int )
-                Long::class.createType() -> editor.putLong( property.name, property.getter.call(this) as Long )
-                Float::class.createType() -> editor.putFloat( property.name, property.getter.call(this) as Float )
-                String::class.createType() -> editor.putString( property.name, property.getter.call(this) as String )
-            }
-        }
-
-        editor.apply()
+        preferences.edit()
+            .putInt(KEY_ALGORITHM, algorithm)
+            .putInt(KEY_MOTION_METHOD, motionMethod)
+            .putInt(KEY_STRENGTH, strength)
+            .putBoolean(KEY_ENCODE_H265, encodeH265)
+            .putBoolean(KEY_KEEP_AUDIO, keepAudio)
+            .apply()
     }
 }
