@@ -21,15 +21,17 @@ class MaskEditFragment(activity: MainActivity, image: Mat, private val mask: Mat
         }
 
         private fun matToBitmap( image: Mat, bitmap: Bitmap ) {
-            val imageRGB: Mat
             if (CvType.CV_8UC1 == image.type()) {
-                imageRGB = Mat()
-                merge(listOf(image, image, image), imageRGB)
+                val imageRGB = Mat()
+                try {
+                    merge(listOf(image, image, image), imageRGB)
+                    Utils.matToBitmap(imageRGB, bitmap)
+                } finally {
+                    imageRGB.release()
+                }
             } else {
-                imageRGB = image
+                Utils.matToBitmap(image, bitmap)
             }
-
-            Utils.matToBitmap(imageRGB, bitmap)
         }
     }
 
@@ -104,7 +106,12 @@ class MaskEditFragment(activity: MainActivity, image: Mat, private val mask: Mat
         if (!mask.empty()) {
             matToBitmap(mask, maskBitmap)
         } else {
-            matToBitmap(Mat.zeros(image.rows(), image.cols(), CvType.CV_8UC1), maskBitmap)
+            val emptyMask = Mat.zeros(image.rows(), image.cols(), CvType.CV_8UC1)
+            try {
+                matToBitmap(emptyMask, maskBitmap)
+            } finally {
+                emptyMask.release()
+            }
         }
 
         paint.isAntiAlias = false
@@ -133,21 +140,26 @@ class MaskEditFragment(activity: MainActivity, image: Mat, private val mask: Mat
         if (!homeButton) return
 
         val maskMat = Mat()
-        Utils.bitmapToMat(maskBitmap, maskMat)
         val channels = mutableListOf<Mat>()
-        split(maskMat, channels)
-        val maskChannel = channels[0]
-        val maskChannelIsEmpty = 0 == countNonZero(maskChannel)
-        if (maskChannelIsEmpty && mask.empty()) return //nothing to do
+        try {
+            Utils.bitmapToMat(maskBitmap, maskMat)
+            split(maskMat, channels)
+            val maskChannel = channels[0]
+            val maskChannelIsEmpty = 0 == countNonZero(maskChannel)
+            if (maskChannelIsEmpty && mask.empty()) return //nothing to do
 
-        if (maskChannelIsEmpty) {
-            mask.release()
-        } else {
-            if (mask.empty()) mask.create(maskChannel.rows(), maskChannel.cols(), CvType.CV_8UC1)
-            maskChannel.copyTo(mask)
+            if (maskChannelIsEmpty) {
+                mask.release()
+            } else {
+                if (mask.empty()) mask.create(maskChannel.rows(), maskChannel.cols(), CvType.CV_8UC1)
+                maskChannel.copyTo(mask)
+            }
+
+            onOKListener.invoke()
+        } finally {
+            for (channel in channels) channel.release()
+            maskMat.release()
         }
-
-        onOKListener.invoke()
     }
 
     override fun onCreateView(inflater: LayoutInflater, container: ViewGroup?, savedInstanceState: Bundle?): View {

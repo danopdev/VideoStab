@@ -108,6 +108,7 @@ class VideoEncoder(
         if (videoTrackIndex >= 0) muxer.stop()
         muxer.release()
         surface.release()
+        bitmap.recycle()
     }
 
     fun write(frame: Mat) {

@@ -24,11 +24,18 @@ class ImagesFramesInput(private val context: Context, inputUris: List<Uri>) : Fr
 
         private fun loadImage(context: Context, uri: Uri): Mat {
             val inputStream = context.contentResolver.openInputStream(uri) ?: throw FileNotFoundException()
-            val bitmap = BitmapFactory.decodeStream(inputStream)
-            inputStream.close()
+            val bitmap = try {
+                BitmapFactory.decodeStream(inputStream)
+            } finally {
+                inputStream.close()
+            }
             if (null == bitmap) throw FileNotFoundException()
             val image = Mat()
-            Utils.bitmapToMat(bitmap, image)
+            try {
+                Utils.bitmapToMat(bitmap, image)
+            } finally {
+                bitmap.recycle()
+            }
             return image
         }
     }
@@ -79,8 +86,14 @@ class ImagesFramesInput(private val context: Context, inputUris: List<Uri>) : Fr
         _uris = sortedResult.second
 
         val firstImage = loadImage(context, _uris[0])
-        val firstImageWidth = firstImage.width()
-        val firstImageHeight = firstImage.height()
+        val firstImageWidth: Int
+        val firstImageHeight: Int
+        try {
+            firstImageWidth = firstImage.width()
+            firstImageHeight = firstImage.height()
+        } finally {
+            firstImage.release()
+        }
 
         //Try 1080p
         var outputWidth = 1920
@@ -135,7 +148,14 @@ class ImagesFramesInput(private val context: Context, inputUris: List<Uri>) : Fr
         var counter = 0
         try {
             for(uri in _uris) {
-                if (!callback( counter, _uris.size, scaleImage(loadImage(context, uri)) )) break
+                val loaded = loadImage(context, uri)
+                val scaled = scaleImage(loaded)
+                try {
+                    if (!callback(counter, _uris.size, scaled)) break
+                } finally {
+                    if (scaled !== loaded) scaled.release()
+                    loaded.release()
+                }
                 counter++
             }
         } finally {

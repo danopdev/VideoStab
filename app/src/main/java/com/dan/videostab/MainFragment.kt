@@ -32,15 +32,6 @@ class MainFragment(activity: MainActivity) : AppFragment(activity) {
         const val TITLE_STABILIZE = "Stabilize"
         const val TITLE_SAVE = "Save"
 
-        private fun fixBorder(frame: Mat, crop: Double) {
-            val t = getRotationMatrix2D(Point(frame.cols() / 2.0, frame.rows() / 2.0), 0.0, 1.0 + crop)
-            try {
-                warpAffine(frame, frame, t, frame.size(), INTER_LANCZOS4)
-            } finally {
-                t.release()
-            }
-        }
-
         fun show(activity: MainActivity) {
             activity.pushView("Video Stab", MainFragment(activity))
         }
@@ -742,6 +733,20 @@ class MainFragment(activity: MainActivity) : AppFragment(activity) {
             else -> throw IllegalArgumentException("Invalid crop selection")
         }
 
+        val finalTransforms = if (crop >= 0.001) {
+            val zoom = 1.0 + crop
+            val cx = framesInput.width / 2.0
+            val cy = framesInput.height / 2.0
+            val zoomMatrix = doubleArrayOf(
+                zoom, 0.0, cx * (1.0 - zoom),
+                0.0, zoom, cy * (1.0 - zoom),
+                0.0, 0.0, 1.0
+            )
+            transforms.map { Transform.multiply(zoomMatrix, it) }
+        } else {
+            transforms
+        }
+
         val videoOutput = VideoEncoder.create(
             tmpOutputVideo,
             outputFrameRate,
@@ -755,21 +760,237 @@ class MainFragment(activity: MainActivity) : AppFragment(activity) {
             throw FileNotFoundException(tmpOutputVideo)
         }
 
-        val frameStabilized = Mat()
-        val t = Mat(3, 3, CV_64F)
+        val workerCount = min(4, max(1, Runtime.getRuntime().availableProcessors() - 1))
 
         try {
             BusyDialog.showCancel()
-            framesInput.forEachFrame { index, size, frame ->
-                BusyDialog.show(TITLE_STABILIZE, index, size)
-                if (BusyDialog.isCanceled()) {
-                    false
-                } else {
-                    t.put(0, 0, *transforms[index])
-                    warpPerspective(frame, frameStabilized, t, frame.size(), INTER_LANCZOS4)
-                    if (crop >= 0.001) fixBorder(frameStabilized, crop)
-                    videoOutput.write(frameStabilized)
-                    true
+            if (workerCount == 1) {
+                val frameStabilized = Mat()
+                val t = Mat(3, 3, CV_64F)
+                try {
+                    framesInput.forEachFrame { index, size, frame ->
+                        BusyDialog.show(TITLE_STABILIZE, index, size)
+                        if (BusyDialog.isCanceled()) {
+                            false
+                        } else {
+                            t.put(0, 0, *finalTransforms[index])
+                            warpPerspective(frame, frameStabilized, t, frame.size(), INTER_LANCZOS4)
+                            videoOutput.write(frameStabilized)
+                            true
+                        }
+                    }
+                } finally {
+                    frameStabilized.release()
+                    t.release()
+                }
+            } else {
+                class WarpJob(val frameIndex: Int, val frame: Mat)
+
+                val previousOpenCvThreads = Core.getNumThreads()
+                Core.setNumThreads(1)
+                val maxPendingJobs = workerCount * 2
+                val maxPendingResults = workerCount * 2
+
+                val lock = ReentrantLock()
+                val jobAvailable = lock.newCondition()
+                val spaceOrResult = lock.newCondition()
+                val jobs = ArrayDeque<WarpJob>()
+                val results = HashMap<Int, Mat>()
+                var nextToEncode = 0
+                var totalJobsQueued = 0
+                var doneReading = false
+                var stop = false
+                var cancelled = false
+                var errorFrame = Int.MAX_VALUE
+                var firstError: Throwable? = null
+                var totalSize = framesInput.size
+                var workers = emptyList<Thread>()
+
+                fun drainReadyFrames() {
+                    while (true) {
+                        val warped: Mat
+                        val frameIndex: Int
+                        lock.withLock {
+                            val ready = results.remove(nextToEncode) ?: return
+                            frameIndex = nextToEncode
+                            warped = ready
+                            spaceOrResult.signal()
+                        }
+                        try {
+                            if (BusyDialog.isCanceled()) {
+                                lock.withLock {
+                                    cancelled = true
+                                    stop = true
+                                    jobAvailable.signalAll()
+                                    spaceOrResult.signalAll()
+                                }
+                                return
+                            }
+                            videoOutput.write(warped)
+                        } finally {
+                            warped.release()
+                        }
+                        nextToEncode++
+                        BusyDialog.show(TITLE_STABILIZE, nextToEncode, totalSize)
+                    }
+                }
+
+                try {
+                    workers = List(workerCount) { workerIndex ->
+                        Thread({
+                            val t = Mat(3, 3, CV_64F)
+                            try {
+                                while (true) {
+                                    val job: WarpJob = lock.withLock {
+                                        while (!stop && jobs.isEmpty() && !doneReading) {
+                                            jobAvailable.await()
+                                        }
+                                        if (stop || (jobs.isEmpty() && doneReading)) {
+                                            return@Thread
+                                        }
+                                        val next = jobs.removeFirst()
+                                        spaceOrResult.signal()
+                                        next
+                                    }
+                                    val warped = Mat()
+                                    var transferred = false
+                                    try {
+                                        if (BusyDialog.isCanceled()) {
+                                            lock.withLock {
+                                                cancelled = true
+                                                stop = true
+                                                jobAvailable.signalAll()
+                                                spaceOrResult.signalAll()
+                                            }
+                                            return@Thread
+                                        }
+                                        t.put(0, 0, *finalTransforms[job.frameIndex])
+                                        warpPerspective(job.frame, warped, t, job.frame.size(), INTER_LANCZOS4)
+                                        lock.withLock {
+                                            if (!stop) {
+                                                results[job.frameIndex] = warped
+                                                transferred = true
+                                                spaceOrResult.signal()
+                                            }
+                                        }
+                                    } catch (e: Throwable) {
+                                        lock.withLock {
+                                            if (job.frameIndex < errorFrame) {
+                                                errorFrame = job.frameIndex
+                                                firstError = e
+                                            }
+                                            stop = true
+                                            jobAvailable.signalAll()
+                                            spaceOrResult.signalAll()
+                                        }
+                                        return@Thread
+                                    } finally {
+                                        job.frame.release()
+                                        if (!transferred) warped.release()
+                                    }
+                                }
+                            } finally {
+                                t.release()
+                            }
+                        }, "VideoStab-Warp-$workerIndex").apply { start() }
+                    }
+
+                    framesInput.forEachFrame { index, size, frame ->
+                        totalSize = size
+                        if (BusyDialog.isCanceled()) {
+                            lock.withLock {
+                                cancelled = true
+                                stop = true
+                                jobAvailable.signalAll()
+                                spaceOrResult.signalAll()
+                            }
+                            return@forEachFrame false
+                        }
+                        drainReadyFrames()
+                        val frameCopy = frame.clone()
+                        var queued = false
+                        try {
+                            while (!queued) {
+                                var shouldDrain = false
+                                var shouldBreak = false
+                                lock.withLock {
+                                    while (!stop && !BusyDialog.isCanceled() &&
+                                        !(jobs.size < maxPendingJobs && results.size < maxPendingResults) &&
+                                        !results.containsKey(nextToEncode)
+                                    ) {
+                                        spaceOrResult.await()
+                                    }
+                                    if (stop) {
+                                        shouldBreak = true
+                                    } else if (BusyDialog.isCanceled()) {
+                                        cancelled = true
+                                        stop = true
+                                        jobAvailable.signalAll()
+                                        shouldBreak = true
+                                    } else if (jobs.size < maxPendingJobs && results.size < maxPendingResults) {
+                                        jobs.addLast(WarpJob(index, frameCopy))
+                                        queued = true
+                                        totalJobsQueued++
+                                        jobAvailable.signal()
+                                    } else {
+                                        shouldDrain = true
+                                    }
+                                }
+                                if (shouldBreak) return@forEachFrame false
+                                if (shouldDrain) drainReadyFrames()
+                            }
+                            true
+                        } finally {
+                            if (!queued) frameCopy.release()
+                        }
+                    }
+
+                    lock.withLock {
+                        doneReading = true
+                        jobAvailable.signalAll()
+                    }
+
+                    while (true) {
+                        drainReadyFrames()
+                        val finished = lock.withLock {
+                            while (!stop && nextToEncode < totalJobsQueued &&
+                                !BusyDialog.isCanceled() &&
+                                !results.containsKey(nextToEncode)
+                            ) {
+                                spaceOrResult.await()
+                            }
+                            if (BusyDialog.isCanceled()) {
+                                cancelled = true
+                                stop = true
+                                jobAvailable.signalAll()
+                            }
+                            stop || nextToEncode >= totalJobsQueued
+                        }
+                        if (finished) break
+                    }
+                } finally {
+                    lock.withLock {
+                        stop = true
+                        jobAvailable.signalAll()
+                        spaceOrResult.signalAll()
+                    }
+                    for (worker in workers) {
+                        worker.join()
+                    }
+                    lock.withLock {
+                        while (jobs.isNotEmpty()) {
+                            jobs.removeFirst().frame.release()
+                        }
+                        for (mat in results.values) {
+                            mat.release()
+                        }
+                        results.clear()
+                    }
+                    Core.setNumThreads(previousOpenCvThreads)
+                }
+
+                if (!cancelled && !BusyDialog.isCanceled()) {
+                    firstError?.let { throw it }
                 }
             }
         } catch (e: Exception) {
@@ -777,8 +998,6 @@ class MainFragment(activity: MainActivity) : AppFragment(activity) {
             throw e
         } finally {
             videoOutput.release()
-            frameStabilized.release()
-            t.release()
         }
 
         if (BusyDialog.isCanceled()) {

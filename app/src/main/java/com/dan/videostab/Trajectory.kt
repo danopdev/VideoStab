@@ -17,16 +17,17 @@ fun List<Double>.distribute(): List<Double> {
 
 
 fun List<Double>.movingAverage(windowSize: Int): List<Double> {
-    val result = mutableListOf<Double>()
-
-    for(i in this.indices) {
-        var sum = 0.0
+    if (isEmpty()) return emptyList()
+    val prefix = DoubleArray(size + 1)
+    for (i in indices) {
+        prefix[i + 1] = prefix[i] + this[i]
+    }
+    val result = ArrayList<Double>(size)
+    for (i in indices) {
         val from = if (i >= windowSize) (i - windowSize) else 0
         val to = if ((i + windowSize) < size) (i + windowSize) else (size - 1)
         val count = to - from + 1
-        for(j in from..to) sum += this[j]
-        result.add(sum / count)
+        result.add((prefix[to + 1] - prefix[from]) / count)
     }
-
-    return result.toList()
+    return result
 }
