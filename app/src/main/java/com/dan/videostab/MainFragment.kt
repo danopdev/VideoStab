@@ -16,7 +16,14 @@ import org.opencv.core.CvType.CV_64F
 import org.opencv.imgproc.Imgproc.*
 import java.io.File
 import java.io.FileNotFoundException
+import java.util.ArrayDeque
+import java.util.HashMap
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.locks.ReentrantLock
+import kotlin.concurrent.withLock
 import kotlin.math.atan2
+import kotlin.math.max
+import kotlin.math.min
 
 
 class MainFragment(activity: MainActivity) : AppFragment(activity) {
@@ -299,44 +306,324 @@ class MainFragment(activity: MainActivity) : AppFragment(activity) {
         }
     }
 
+    private class SharedGray(val mat: Mat) {
+        private val refs = AtomicInteger(1)
+
+        fun retain(): SharedGray {
+            refs.incrementAndGet()
+            return this
+        }
+
+        fun release() {
+            if (refs.decrementAndGet() == 0) {
+                mat.release()
+            }
+        }
+    }
+
+    private class MotionJob(
+        val frameIndex: Int,
+        val previous: SharedGray,
+        val current: SharedGray
+    )
+
+    private fun accumulateCameraPath(
+        path: MutableList<DoubleArray>,
+        step: DoubleArray,
+        frameIndex: Int,
+        method: MotionMethod,
+        width: Int,
+        height: Int
+    ) {
+        val next = Transform.multiply(step, path.last())
+        if (method == MotionMethod.HOMOGRAPHY) {
+            require(next[8].isFinite() && kotlin.math.abs(next[8]) > 1e-9) { "Frame $frameIndex: invalid accumulated homography" }
+            val scale = next[8]
+            for (i in next.indices) next[i] /= scale
+            Transform.validate(next, width, height, true, frameIndex)
+        }
+        path.add(next)
+    }
+
     private fun stabAnalyzeAsync(framesInput: FramesInput, method: MotionMethod) {
         cameraPath = null
         val path = mutableListOf<DoubleArray>()
-        var prevFrameGray = Mat()
+        val workerCount = min(4, max(1, Runtime.getRuntime().availableProcessors() - 1))
+        var context: MotionEstimator.AnalysisContext? = null
+        var frameSize: Size? = null
+        var totalSize = framesInput.size
+
         BusyDialog.showCancel()
         try {
-            framesInput.forEachFrame { index, size, readFrame ->
-                BusyDialog.show(TITLE_ANALYSE, index, size)
-                if (BusyDialog.isCanceled()) {
-                    false
-                } else {
-                    val frameGray = Mat()
+            if (workerCount == 1) {
+                var prevFrameGray: Mat? = null
+                MotionEstimator.Workspace().use { workspace ->
                     try {
-                        cvtColor(readFrame, frameGray, COLOR_BGR2GRAY)
-                        if (index == 0) {
-                            path.add(Transform.identity())
-                        } else {
-                            require(frameGray.size() == prevFrameGray.size()) { "Frame $index: frame size changed" }
-                            val step = MotionEstimator.estimate(prevFrameGray, frameGray, firstFrameMask, index, method)
-                            val next = Transform.multiply(step, path.last())
-                            if (method == MotionMethod.HOMOGRAPHY) {
-                                require(next[8].isFinite() && kotlin.math.abs(next[8]) > 1e-9) { "Frame $index: invalid accumulated homography" }
-                                val scale = next[8]
-                                for (i in next.indices) next[i] /= scale
-                                Transform.validate(next, frameGray.cols(), frameGray.rows(), true, index)
+                        framesInput.forEachFrame { index, size, readFrame ->
+                            BusyDialog.show(TITLE_ANALYSE, index, size)
+                            if (BusyDialog.isCanceled()) {
+                                false
+                            } else {
+                                val frameGray = Mat()
+                                var transferred = false
+                                try {
+                                    cvtColor(readFrame, frameGray, COLOR_BGR2GRAY)
+                                    if (index == 0) {
+                                        frameSize = frameGray.size()
+                                        context = MotionEstimator.AnalysisContext(frameSize!!, firstFrameMask, method)
+                                        path.add(Transform.identity())
+                                    } else {
+                                        val prev = prevFrameGray!!
+                                        require(frameGray.size() == frameSize) { "Frame $index: frame size changed" }
+                                        val step = MotionEstimator.estimate(prev, frameGray, firstFrameMask, index, method, context, workspace)
+                                        accumulateCameraPath(path, step, index, method, frameGray.cols(), frameGray.rows())
+                                        prev.release()
+                                    }
+                                    prevFrameGray = frameGray
+                                    transferred = true
+                                } finally {
+                                    if (!transferred) frameGray.release()
+                                }
+                                true
                             }
-                            path.add(next)
                         }
-                        prevFrameGray.release()
-                        prevFrameGray = frameGray.clone()
                     } finally {
-                        frameGray.release()
+                        prevFrameGray?.release()
                     }
-                    true
+                }
+            } else {
+                val previousOpenCvThreads = Core.getNumThreads()
+                Core.setNumThreads(1)
+                val maxPendingJobs = workerCount * 2
+                val maxPendingResults = workerCount * 3
+
+                val lock = ReentrantLock()
+                val jobAvailable = lock.newCondition()
+                val spaceOrResult = lock.newCondition()
+                val jobs = ArrayDeque<MotionJob>()
+                val results = HashMap<Int, DoubleArray>()
+                var nextToAccumulate = 1
+                var totalJobsQueued = 0
+                var doneReading = false
+                var stop = false
+                var cancelled = false
+                var errorFrame = Int.MAX_VALUE
+                var firstError: Throwable? = null
+                var width = 0
+                var height = 0
+                var workers = emptyList<Thread>()
+                var previousGray: SharedGray? = null
+
+                fun drainReadyResults() {
+                    while (true) {
+                        val step: DoubleArray
+                        val frameIndex: Int
+                        lock.withLock {
+                            val ready = results.remove(nextToAccumulate) ?: return
+                            frameIndex = nextToAccumulate
+                            step = ready
+                            spaceOrResult.signal()
+                        }
+                        if (BusyDialog.isCanceled()) {
+                            lock.withLock {
+                                cancelled = true
+                                stop = true
+                                jobAvailable.signalAll()
+                                spaceOrResult.signalAll()
+                            }
+                            return
+                        }
+                        accumulateCameraPath(path, step, frameIndex, method, width, height)
+                        nextToAccumulate++
+                        BusyDialog.show(TITLE_ANALYSE, nextToAccumulate, totalSize)
+                    }
+                }
+
+                try {
+                    workers = List(workerCount) { workerIndex ->
+                        Thread({
+                            MotionEstimator.Workspace().use { workspace ->
+                                while (true) {
+                                    val job: MotionJob = lock.withLock {
+                                        while (!stop && jobs.isEmpty() && !doneReading) {
+                                            jobAvailable.await()
+                                        }
+                                        if (stop || (jobs.isEmpty() && doneReading)) {
+                                            return@use
+                                        }
+                                        val next = jobs.removeFirst()
+                                        spaceOrResult.signal()
+                                        next
+                                    }
+                                    try {
+                                        if (BusyDialog.isCanceled()) {
+                                            lock.withLock {
+                                                cancelled = true
+                                                stop = true
+                                                jobAvailable.signalAll()
+                                                spaceOrResult.signalAll()
+                                            }
+                                            return@use
+                                        }
+                                        val step = MotionEstimator.estimate(
+                                            job.previous.mat,
+                                            job.current.mat,
+                                            firstFrameMask,
+                                            job.frameIndex,
+                                            method,
+                                            context,
+                                            workspace
+                                        )
+                                        lock.withLock {
+                                            if (!stop) {
+                                                results[job.frameIndex] = step
+                                                spaceOrResult.signal()
+                                            }
+                                        }
+                                    } catch (t: Throwable) {
+                                        lock.withLock {
+                                            if (job.frameIndex < errorFrame) {
+                                                errorFrame = job.frameIndex
+                                                firstError = t
+                                            }
+                                            stop = true
+                                            jobAvailable.signalAll()
+                                            spaceOrResult.signalAll()
+                                        }
+                                        return@use
+                                    } finally {
+                                        job.previous.release()
+                                        job.current.release()
+                                    }
+                                }
+                            }
+                        }, "VideoStab-Analyze-$workerIndex").apply { start() }
+                    }
+
+                    framesInput.forEachFrame { index, size, readFrame ->
+                        totalSize = size
+                        if (BusyDialog.isCanceled()) {
+                            lock.withLock {
+                                cancelled = true
+                                stop = true
+                                jobAvailable.signalAll()
+                                spaceOrResult.signalAll()
+                            }
+                            return@forEachFrame false
+                        }
+                        if (index > 0) drainReadyResults()
+                        val frameGrayMat = Mat()
+                        var currentGray: SharedGray? = null
+                        var wrapped = false
+                        try {
+                            cvtColor(readFrame, frameGrayMat, COLOR_BGR2GRAY)
+                            currentGray = SharedGray(frameGrayMat)
+                            wrapped = true
+                            if (index == 0) {
+                                frameSize = frameGrayMat.size()
+                                width = frameGrayMat.cols()
+                                height = frameGrayMat.rows()
+                                context = MotionEstimator.AnalysisContext(frameSize!!, firstFrameMask, method)
+                                path.add(Transform.identity())
+                                previousGray = currentGray
+                                currentGray = null
+                                BusyDialog.show(TITLE_ANALYSE, 1, size)
+                                return@forEachFrame true
+                            }
+                            require(frameGrayMat.size() == frameSize) { "Frame $index: frame size changed" }
+
+                            var queued = false
+                            while (!queued) {
+                                var shouldDrain = false
+                                var shouldBreak = false
+                                lock.withLock {
+                                    while (!stop && !BusyDialog.isCanceled() &&
+                                        !(jobs.size < maxPendingJobs && results.size < maxPendingResults) &&
+                                        !results.containsKey(nextToAccumulate)
+                                    ) {
+                                        spaceOrResult.await()
+                                    }
+                                    if (stop) {
+                                        shouldBreak = true
+                                    } else if (BusyDialog.isCanceled()) {
+                                        cancelled = true
+                                        stop = true
+                                        jobAvailable.signalAll()
+                                        shouldBreak = true
+                                    } else if (jobs.size < maxPendingJobs && results.size < maxPendingResults) {
+                                        val prev = previousGray!!
+                                        val curr = currentGray!!
+                                        jobs.addLast(MotionJob(index, prev, curr.retain()))
+                                        previousGray = curr
+                                        currentGray = null
+                                        totalJobsQueued++
+                                        jobAvailable.signal()
+                                        queued = true
+                                    } else {
+                                        shouldDrain = true
+                                    }
+                                }
+                                if (shouldBreak) return@forEachFrame false
+                                if (shouldDrain) drainReadyResults()
+                            }
+                            true
+                        } finally {
+                            currentGray?.release()
+                            if (!wrapped) {
+                                frameGrayMat.release()
+                            }
+                        }
+                    }
+
+                    lock.withLock {
+                        doneReading = true
+                        jobAvailable.signalAll()
+                    }
+
+                    while (true) {
+                        drainReadyResults()
+                        val finished = lock.withLock {
+                            while (!stop && nextToAccumulate <= totalJobsQueued &&
+                                !BusyDialog.isCanceled() &&
+                                !results.containsKey(nextToAccumulate)
+                            ) {
+                                spaceOrResult.await()
+                            }
+                            if (BusyDialog.isCanceled()) {
+                                cancelled = true
+                                stop = true
+                                jobAvailable.signalAll()
+                            }
+                            stop || nextToAccumulate > totalJobsQueued
+                        }
+                        if (finished) break
+                    }
+                } finally {
+                    lock.withLock {
+                        stop = true
+                        jobAvailable.signalAll()
+                        spaceOrResult.signalAll()
+                    }
+                    for (worker in workers) {
+                        worker.join()
+                    }
+                    lock.withLock {
+                        while (jobs.isNotEmpty()) {
+                            val job = jobs.removeFirst()
+                            job.previous.release()
+                            job.current.release()
+                        }
+                    }
+                    previousGray?.release()
+                    Core.setNumThreads(previousOpenCvThreads)
+                }
+
+                if (!cancelled && !BusyDialog.isCanceled()) {
+                    firstError?.let { throw it }
                 }
             }
         } finally {
-            prevFrameGray.release()
+            context?.close()
         }
         if (!BusyDialog.isCanceled()) {
             require(path.isNotEmpty()) { "Input contains no frames" }
